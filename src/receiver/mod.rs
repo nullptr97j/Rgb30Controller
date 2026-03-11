@@ -25,7 +25,7 @@ pub trait InputVirtualDevice: Sized {
     fn sync_analog(
         &mut self,
         idx: u8,
-        scaled_axis: rgb30::ScaledAnalog
+        x: i8, y: i8
     ) -> anyhow::Result<()>;
 }
 
@@ -64,13 +64,10 @@ impl<V: InputVirtualDevice> VirtualGamepad<V> {
         // Process axes with threshold
         let mut report_axis_iter = report.axis.iter();
 
-        let scale_axis = |value| {
-            (value as f32 / 127.0 * rgb30::JOY_RANGE as f32) as i16
-        };
-
         for (i, analog) in self.last_report.clone().axis
             .chunks(2)
             .enumerate() {
+
             for old_axis in analog.iter().copied() {
                 let new_axis = *report_axis_iter.next().unwrap();
 
@@ -81,10 +78,8 @@ impl<V: InputVirtualDevice> VirtualGamepad<V> {
 
             self.device.sync_analog(
                 i as u8,
-                [
-                    scale_axis(analog[0]),
-                    scale_axis(analog[1])
-                ],
+                analog[0],
+                analog[1]
             )?;
         }
                 

@@ -1,6 +1,7 @@
 pub const BITS: usize = 8;
 
-pub unsafe trait BitRepr: bytemuck::Pod + bytemuck::Zeroable + std::ops::Shl<usize> + std::ops::BitXor<Output = Self> + std::cmp::PartialEq{
+pub unsafe trait BitRepr:
+    bytemuck::Pod + bytemuck::Zeroable + num_traits::PrimInt {
     type Bytes: bytemuck::Pod + bytemuck::Zeroable + AsRef<[u8]> + AsMut<[u8]>;
 
     const BIT_SIZE: usize = std::mem::size_of::<Self>() * BITS;
@@ -99,6 +100,16 @@ impl<B: BitRepr> PackedBitset<B> {
     }
 
     #[inline]
+    pub const fn from_bytes(bytes: B::Bytes) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub fn from_raw(raw: B) -> Self {
+        Self(raw.to_bytes())
+    }
+
+    #[inline]
     pub fn into_raw(self) -> B {
         B::from_bytes(self.0)
     }
@@ -155,6 +166,17 @@ impl<B: BitRepr> PackedBitset<B> {
     // Iterator over all bits with their values
     pub fn iter(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
         (0..B::BIT_SIZE).map(move |i| (i, unsafe { self.get_unchecked(i) }))
+    }
+
+
+    // Check if a specific key is pressed
+    pub fn contains(&self, idx: usize) -> bool {
+        self.get(idx).unwrap_or(false)
+    }
+
+    // Check if any of the D-pad keys changed
+    pub fn contains_any(&self, mask: Self) -> bool {
+        (self.into_raw() & mask.into_raw()) != B::ZERO
     }
 
     /// # Safety

@@ -18,6 +18,7 @@ tokio = { version = "1.49.0", features = ["full"] }
 sdl2 = { version = "0.38.0", optional = true }
 
 triple_buffer = "9.0.0"
+num-traits = "0.2.19"
 
 [profile.release]
 opt-level = 3

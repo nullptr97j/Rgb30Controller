@@ -23,6 +23,16 @@ pub const AXIS_COUNT: usize = 4;
 pub type KeySet = Bitset<u16>;
 pub type ScaledAnalog = [i16;2];
 
+pub const DPAD_MASK: KeySet = {
+    let mut mask = 0u16;
+    mask |= 1 << Key::Up as u16;
+    mask |= 1 << Key::Down as u16;
+    mask |= 1 << Key::Left as u16;
+    mask |= 1 << Key::Right as u16;
+    KeySet::from_bytes(mask.to_le_bytes())
+};
+
+
 #[repr(C)]
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ControllerReport {
