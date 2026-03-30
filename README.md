@@ -23,7 +23,7 @@ When I bought the RGB30 I was pretty dissapointed when I saw there was no offici
 - **80Hz update rate**: With <1ms processing overhead, being modifiable.
 - **Configurable key mappings**: Use the provided configs or make your own.
 
-## Prequisites
+## Prerequisites
 ### For ARM64 Cross-Compilation (RGB30 / Powkiddy)
 To build the sender for the handheld, you'll need:
 **1. Add the ARM64 target to Rust:**
@@ -51,12 +51,13 @@ sudo apt-get install rsync openssh-client
 
   3. Set the Handheld's IP address
   ```bash
-  export HANDHELD_IP="YOUR_ADDRESS:YOUR_PORT"
+  export HANDHELD_IP="YOUR_ADDRESS"
   ```
   
   4. Set the PC's IP address
+  (The port is hardcoded to 4040 in the sender)
   ```bash
-  export PC_ADDR="YOUR_ADDRESS:YOUR_PORT"
+  export PC_ADDR="YOUR_ADDRESS:4040"
   ```
 
   5. Build and ship the sender binary to the handheld:
@@ -68,7 +69,7 @@ sudo apt-get install rsync openssh-client
   6. Go to the Handheld's emulation station menu, find "Portmaster" and you should see the 'Controller port' there. Press A to launch it.
 
 - **For the linux PC**:
-  1. Make sure all the dependencies from **Prequisites** are installed.
+  1. Make sure all the dependencies from **Prerequisites** are installed.
   
   2. Once they're all installed, you should be able to just run the receiver:
   ```bash
@@ -76,3 +77,22 @@ sudo apt-get install rsync openssh-client
   ```
 
   3. If it builds and runs correctly, and you followed the above steps on the handheld. You should be able to see the connection working!
+
+## Troubleshooting
+
+**Connection not working**
+- Verify both devices are on the same WiFi network
+- Check the IP address with `ip addr` on both devices
+- Ensure no firewall is blocking UDP port 4040
+
+**Build fails with linker errors**
+- Make sure `gcc-aarch64-linux-gnu` is installed
+- Verify `.cargo/config.toml` exists with the linker configuration
+
+**Sender crashes**
+- Check on the handheld's /roms/ports/controller/log.txt for details.
+## Acknowledgments
+
+- Built with [Rust](https://www.rust-lang.org/) and [SDL2](https://www.libsdl.org/)
+- Thanks to the [Rocknix](https://rocknix.org/) community for making the RGB30 such a hackable device
+- Special thanks to my cousins for playtesting (and demanding co-op games!)
