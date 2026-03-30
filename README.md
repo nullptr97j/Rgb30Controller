@@ -90,6 +90,7 @@ sudo apt-get install rsync openssh-client
 
 **Sender crashes**
 - Check on the handheld's /roms/ports/controller/log.txt for details.
+
 ## Acknowledgments
 
 - Built with [Rust](https://www.rust-lang.org/) and [SDL2](https://www.libsdl.org/)
