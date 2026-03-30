@@ -36,7 +36,7 @@ pub const DPAD_MASK: KeySet = {
 #[repr(C)]
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ControllerReport {
-    pub seq: u8,
+    pub seq: u16,
     pub buttons: KeySet,
     pub axis: [i8;AXIS_COUNT]
 }

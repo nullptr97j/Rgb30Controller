@@ -92,7 +92,7 @@ struct Client<V: InputVirtualDevice> {
     gamepad: VirtualGamepad<V>,
     last_seen: Instant,
     packets_received: u64,
-    last_seq: u8,
+    last_seq: u16,
     addr: SocketAddr
 }
 
@@ -110,6 +110,8 @@ impl<V: InputVirtualDevice> Client<V> {
     fn update(&mut self, report: &rgb30::ControllerReport) -> Result<(), Box<dyn std::error::Error>> {
         self.packets_received += 1;
         self.last_seen = Instant::now();
+
+        const MAX_PLUS_1: u32 = (u16::MAX as u32) + 1;
         
         // Optional: Detect packet loss
         let expected = self.last_seq.wrapping_add(1);
@@ -117,9 +119,9 @@ impl<V: InputVirtualDevice> Client<V> {
             let lost = if report.seq > expected {
                 (report.seq - expected) as u32
             } else {
-                256 - expected as u32 + report.seq as u32
+                MAX_PLUS_1 - expected as u32 + report.seq as u32
             };
-            if lost < 10 {  // Don't spam on wraparound
+            if lost < 256 {  // Don't spam on wraparound
                 println!("⚠️  Lost {} packets (seq {} -> {})", lost, expected, report.seq);
             }
         }

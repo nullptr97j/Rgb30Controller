@@ -30,8 +30,8 @@ struct SenderStats {
     last_packet_time: Option<Instant>
 }
 
-impl Default for SenderConfig {
-    fn default() -> Self {
+impl SenderConfig {
+    fn new() -> anyhow::Result<Self> {
         let send_rate_hz = std::env::var("SEND_RATE_HZ")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -40,14 +40,32 @@ impl Default for SenderConfig {
         // Clamp to reasonable range (30-200Hz) to prevent crazy values
         let send_rate_hz = send_rate_hz.clamp(30, 200);
 
-        Self {
-            server_addr: std::env::var("PC_ADDR")
-                .map(|addr| CompactString::from_string_buffer(addr))
-                .unwrap_or(CompactString::const_new("192.168.0.30:4040")),
+        Ok(Self {
+            server_addr: {
+                let pc_addr = std::env::var("PC_ADDR")
+                    .map(|addr| CompactString::from_string_buffer(addr));
+
+                match pc_addr {
+                    Ok(pc_addr) => pc_addr,
+                    Err(err) => {
+                        let pc_addr = option_env!("PC_ADDR");
+
+                        if let Some(pc_addr) = pc_addr {
+                            CompactString::const_new(pc_addr)
+                        }
+                        else {
+                            return Err(err)
+                                .with_context(|| {
+                                    "Unable to find PC_ADDR envvar at either compile time and runtime."
+                                });
+                        }
+                    }
+                }
+            },
             send_rate_hz,
             reconnect_interval: Duration::from_secs(2),
             stats_print_interval: Duration::from_secs(5),
-        }
+        })
     }
 }
 
@@ -152,7 +170,7 @@ pub async fn run(&mut self, device_path: &str) -> anyhow::Result<()> {
     let mut stats_interval = tokio::time::interval(self.config.stats_print_interval);
     let mut check_exit = tokio::time::interval(Duration::from_millis(100));
     
-    let mut seq: u8 = 0;
+    let mut seq: u16 = 0;
     let mut consecutive_failures = 0;
 
     'main_loop: loop {
@@ -268,7 +286,7 @@ pub async fn run(&mut self, device_path: &str) -> anyhow::Result<()> {
         }
     }
 
-    fn create_report(&self, report: rgb30::ControllerReport, seq: u8) -> rgb30::ControllerReport {
+    fn create_report(&self, report: rgb30::ControllerReport, seq: u16) -> rgb30::ControllerReport {
         rgb30::ControllerReport {
             seq,
             buttons: report.buttons,
@@ -293,7 +311,7 @@ pub async fn run() -> anyhow::Result<()> {
     canvas.present();
 
     let mut controller_sender = ControllerSender::new(
-        SenderConfig::default()
+        SenderConfig::new()?
     ).with_context(|| "Error opening controller sender")?;
 
     controller_sender.run(

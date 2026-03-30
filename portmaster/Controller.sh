@@ -10,4 +10,5 @@ cd $GAMEDIR
 BINARY=$GAMEDIR/controller
 $ESUDO chmod +x $BINARY
 
+# Replace with your address
 ./controller
