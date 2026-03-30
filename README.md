@@ -1,8 +1,7 @@
 # RGB30 controller
 
-*** Turn your Powkiddy RGB30 handheld into a wireless PC controller. ***
-
-[TO-DO: Demo Video Link]
+***Turn your Powkiddy RGB30 handheld into a wireless PC controller.***
+https://youtu.be/0FFkKP6MmiA
 
 ### What it Does
 This Rust project turns a Linux-based handheld (currently only the RGB30 is supported using the Rocknix OS, other devices may be supported but I have no way to test them) into a wireless controller for PC gaming. The handheld runs a client and sends button presses and analog stick movements over an UDP server to your local PC, which then emulates either:
