@@ -51,7 +51,8 @@ sudo apt-get install rsync openssh-client
 
   3. Set the Handheld's IP address
   ```bash
-  export HANDHELD_IP="YOUR_ADDRESS"
+  export 
+HANDHELD_IP="YOUR_ADDRESS"
   ```
   
   4. Set the PC's IP address

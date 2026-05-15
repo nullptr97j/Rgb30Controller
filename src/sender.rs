@@ -138,7 +138,7 @@ pub async fn run(&mut self, device_path: &str) -> anyhow::Result<()> {
     println!("🎮 RGB30 Controller Sender (Async)");
     println!("📡 Target: {}", self.config.server_addr);
     println!("📊 Send rate: {} Hz", self.config.send_rate_hz);
-    println!("🔌 Press Select+Start for 2s to exit");
+    println!("🔌 Press Select+Start to exit");
 
     let event_stream = evdev::Device::open(device_path)?
         .into_event_stream()?;
