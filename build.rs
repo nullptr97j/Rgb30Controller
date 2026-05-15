@@ -3,7 +3,7 @@ fn main () {
     
     if is_sender {
         println!("cargo:warning=SDL2 feature enabled, linking SDL2");
-        println!("cargo:rustc-link-search=native=/home/null/Coding/tools/controller/libs");
+        println!("cargo:rustc-link-search=native=./libs");
         println!("cargo:rustc-link-lib=asound");
     }
 }
