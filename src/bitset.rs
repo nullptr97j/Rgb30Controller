@@ -46,7 +46,7 @@ impl_bit_repr!(u128);
 impl_bit_repr!(i128);
 
 #[repr(transparent)]
-#[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    #[derive(Default, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PackedBitset<B: BitRepr>(B::Bytes);
 
 pub struct MutBorrowedBit<'a> {

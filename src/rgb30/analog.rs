@@ -24,7 +24,6 @@ impl Analog {
 
             Axis::RX => if positive { Self::RightAnalogRight } else { Self::RightAnalogLeft },
             Axis::RY => if positive { Self::RightAnalogUp } else { Self::RightAnalogDown },
-            _ => unreachable!()
         }
     }
 

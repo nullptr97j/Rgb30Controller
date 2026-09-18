@@ -32,13 +32,12 @@ pub const DPAD_MASK: KeySet = {
     KeySet::from_bytes(mask.to_le_bytes())
 };
 
-
 #[repr(C)]
-#[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ControllerReport {
     pub seq: u16,
     pub buttons: KeySet,
-    pub axis: [i8;AXIS_COUNT]
+    pub axis: [i8; AXIS_COUNT]
 }
 
 pub fn build_abs_info() -> AbsInfo {

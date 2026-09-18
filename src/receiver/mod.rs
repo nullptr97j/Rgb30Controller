@@ -8,20 +8,24 @@ use anyhow::Context;
 use tokio::{net::UdpSocket, time::MissedTickBehavior};
 
 use crate::{
-    back::{
+    HEARTBEAT_MS, back::{
         gamepad::GamepadDevice,
-        keyboard::{KeyboardDevice, Mappings},
-    },
-    rgb30,
+        keyboard_mouse::{KeyboardMouseDevice, Mappings as KeyboardMouseMappings}
+    }, rgb30
 };
 
 mod gamepad;
 mod keyboard;
 mod nintendo;
+mod mouse;
+mod keyboard_mouse;
 
-const AXIS_CHANGE_THRESHOLD: i16 = 4; // About 3% change
+const AXIS_CHANGE_THRESHOLD: i16 = 4;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const PORT: u16 = 4040;
+
+/// Only log packet loss every N occurrences to avoid flooding stderr
+const LOSS_LOG_THROTTLE: u64 = 32;
 
 pub trait InputVirtualDevice: Sized {
     type Builder: Clone;
@@ -29,8 +33,19 @@ pub trait InputVirtualDevice: Sized {
     fn build(b: Self::Builder) -> anyhow::Result<Self>;
     fn sync_keys(&mut self, old_keys: rgb30::KeySet, new_keys: rgb30::KeySet)
     -> anyhow::Result<()>;
-
     fn sync_analog(&mut self, idx: u8, x: i8, y: i8) -> anyhow::Result<()>;
+    fn flush(&mut self) -> anyhow::Result<()>;
+
+    /// Called at a high rate by the receiver to emit time-based motion.
+    /// Default is a no-op for devices that don't need it.
+    fn tick_motion(&mut self, _dt_micros: u32) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Called when the active client disconnects. Devices that maintain
+    /// cross-packet state (motion accumulators, stored stick positions)
+    /// should reset it here so a stale value doesn't keep driving output.
+    fn on_client_disconnect(&mut self) {}
 }
 
 struct VirtualGamepad<V: InputVirtualDevice> {
@@ -41,8 +56,6 @@ struct VirtualGamepad<V: InputVirtualDevice> {
 
 impl<V: InputVirtualDevice> VirtualGamepad<V> {
     fn new(device: V) -> anyhow::Result<Self> {
-        //let device = create_virtual_gamepad()?;
-
         Ok(Self {
             device,
             last_report: rgb30::ControllerReport::default(),
@@ -56,17 +69,13 @@ impl<V: InputVirtualDevice> VirtualGamepad<V> {
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.axis_changed = false;
 
-        // 🔥 Your elegant diff method in action!
         let changed_buttons = self.last_report.buttons.diff(report.buttons);
 
-        // Process changed buttons
-        // Send sync if anything changed
         if changed_buttons.into_raw() != 0 {
             self.device
                 .sync_keys(self.last_report.buttons, report.buttons)?;
         }
 
-        // Process axes with threshold
         let mut report_axis_iter = report.axis.iter();
 
         for (i, analog) in self.last_report.clone().axis.chunks(2).enumerate() {
@@ -81,6 +90,7 @@ impl<V: InputVirtualDevice> VirtualGamepad<V> {
             self.device.sync_analog(i as u8, analog[0], analog[1])?;
         }
 
+        self.device.flush()?;
         self.last_report = *report;
         Ok(())
     }
@@ -88,8 +98,10 @@ impl<V: InputVirtualDevice> VirtualGamepad<V> {
 
 struct Client<V: InputVirtualDevice> {
     gamepad: VirtualGamepad<V>,
+    connected_at: Instant,
     last_seen: Instant,
     packets_received: u64,
+    packets_lost: u64,
     last_seq: u16,
     addr: SocketAddr,
 }
@@ -98,8 +110,10 @@ impl<V: InputVirtualDevice> Client<V> {
     fn new(addr: SocketAddr, device: V) -> anyhow::Result<Self> {
         Ok(Self {
             gamepad: VirtualGamepad::new(device)?,
+            connected_at: Instant::now(),
             last_seen: Instant::now(),
             packets_received: 0,
+            packets_lost: 0,
             last_seq: 0,
             addr,
         })
@@ -112,9 +126,22 @@ impl<V: InputVirtualDevice> Client<V> {
         self.packets_received += 1;
         self.last_seen = Instant::now();
 
+        let delta = report.seq.wrapping_sub(self.last_seq);
+
+        // Duplicate (same seq as last)
+        if delta == 0 && self.packets_received > 0 {
+            return Ok(());
+        }
+
+        // Out of order (old packet arriving late)
+        // A forward distance > 32768 means it's actually a backward step in the 16-bit space
+        if delta > 32768 && self.packets_received > 0 {
+            self.packets_lost += 1;
+            return Ok(());
+        }
+
         const MAX_PLUS_1: u32 = (u16::MAX as u32) + 1;
 
-        // Optional: Detect packet loss
         let expected = self.last_seq.wrapping_add(1);
         if report.seq != expected && self.packets_received > 1 {
             let lost = if report.seq > expected {
@@ -123,11 +150,11 @@ impl<V: InputVirtualDevice> Client<V> {
                 MAX_PLUS_1 - expected as u32 + report.seq as u32
             };
             if lost < 256 {
-                // Don't spam on wraparound
-                println!(
-                    "⚠️  Lost {} packets (seq {} -> {})",
-                    lost, expected, report.seq
-                );
+                self.packets_lost += lost as u64;
+
+                if lost > 16 {
+                    eprintln!("⚠️  Lost {} packets", lost);
+                }
             }
         }
         self.last_seq = report.seq;
@@ -145,7 +172,6 @@ struct Receiver<V: InputVirtualDevice> {
 struct ReceiverStats {
     total_packets: u64,
     total_errors: u64,
-    start_time: Instant,
 }
 
 impl ReceiverStats {
@@ -153,7 +179,6 @@ impl ReceiverStats {
         Self {
             total_packets: 0,
             total_errors: 0,
-            start_time: Instant::now()
         }
     }
 }
@@ -162,13 +187,13 @@ impl<V: InputVirtualDevice> Receiver<V> {
     async fn new() -> anyhow::Result<Self> {
         let socket = UdpSocket::bind(format!("0.0.0.0:{}", PORT)).await?;
 
-        println!("🎮 Receiver listening on port {}", PORT);
-        println!("📡 Waiting for RGB30 controller...");
+        eprintln!("🎮 Receiver listening on port {}", PORT);
+        eprintln!("📡 Waiting for RGB30 controller...");
 
         Ok(Self {
             socket,
             client: None,
-            stats: ReceiverStats::new()
+            stats: ReceiverStats::new(),
         })
     }
 
@@ -176,16 +201,25 @@ impl<V: InputVirtualDevice> Receiver<V> {
         const REPORT_SIZE: usize = core::mem::size_of::<rgb30::ControllerReport>();
         let mut buf = [0u8; REPORT_SIZE];
 
-        // Create interval timers
         let mut cleanup_interval = tokio::time::interval(Duration::from_secs(1));
         cleanup_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         let mut stats_interval = tokio::time::interval(Duration::from_secs(10));
         stats_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        // Lower frequency: 500ms instead of 100ms. Receiver already has
+        // a 5s client timeout as a backstop, so this is plenty.
+        let mut heartbeat_interval =
+            tokio::time::interval(Duration::from_millis(HEARTBEAT_MS.max(500)));
+        heartbeat_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut motion_tick = tokio::time::interval(Duration::from_millis(4));
+        motion_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut last_motion_tick = Instant::now();
+
         loop {
             tokio::select! {
-                // Handle incoming packets
                 recv_result = self.socket.recv_from(&mut buf) => {
                     match recv_result {
                         Ok((size, src)) if size == REPORT_SIZE => {
@@ -202,22 +236,28 @@ impl<V: InputVirtualDevice> Receiver<V> {
                     }
                 }
 
-                // Periodic cleanup
                 _ = cleanup_interval.tick() => {
                     self.cleanup_stale_clients(Instant::now());
                 }
 
-                // Periodic stats printing
                 _ = stats_interval.tick() => {
                     if self.client.is_some() {
                         self.print_stats();
+                    }
+                }
+
+                _ = motion_tick.tick() => {
+                    let now = Instant::now();
+                    let dt = now.duration_since(last_motion_tick).as_micros() as u32;
+                    last_motion_tick = now;
+                    if let Some(client) = &mut self.client {
+                        client.gamepad.device.tick_motion(dt)?;
                     }
                 }
             }
         }
     }
 
-    // Helper method to handle packets (keeps the select! block clean)
     async fn handle_packet(
         &mut self,
         buf: &[u8; core::mem::size_of::<rgb30::ControllerReport>()],
@@ -226,17 +266,15 @@ impl<V: InputVirtualDevice> Receiver<V> {
     ) -> anyhow::Result<()> {
         self.stats.total_packets += 1;
 
-        // Parse report (zero-copy!)
         let report: &rgb30::ControllerReport = bytemuck::from_bytes(buf);
 
-        // Check if this is a new client
         let is_new = match &self.client {
             None => true,
             Some(cur_client) => cur_client.addr != src,
         };
 
         if is_new {
-            println!("🟢 New controller connected from {}", src);
+            eprintln!("🟢 New controller connected from {}", src);
             self.stats = ReceiverStats::new();
 
             match Client::new(
@@ -253,7 +291,6 @@ impl<V: InputVirtualDevice> Receiver<V> {
             }
         }
 
-        // Update the client
         if let Some(client) = &mut self.client {
             if let Err(e) = client.update(report) {
                 eprintln!("Error updating client {}: {}", src, e);
@@ -261,15 +298,19 @@ impl<V: InputVirtualDevice> Receiver<V> {
             }
         }
 
+        // Reply immediately to every packet — this doubles as the heartbeat.
+        // Cheap, no extra state, and can't be starved by select!.
+        let _ = self.socket.send_to(b"OKAY", src).await;
+
         Ok(())
     }
 
     fn cleanup_stale_clients(&mut self, now: Instant) {
-        let keep = if let Some(client) = &self.client {
+        let keep = if let Some(client) = &mut self.client {
             let keep = now.duration_since(client.last_seen) < CLIENT_TIMEOUT;
             if !keep {
-                println!("🔴 Controller {} disconnected (timeout)", client.addr);
-                self.client = None;
+                eprintln!("🔴 Controller {} disconnected (timeout)", client.addr);
+                client.gamepad.device.on_client_disconnect();
             }
             keep
         } else {
@@ -277,50 +318,50 @@ impl<V: InputVirtualDevice> Receiver<V> {
         };
 
         if !keep {
-            self.client = None;
+            self.client = None
         }
     }
 
     fn print_stats(&self) {
-        let uptime = self.stats.start_time.elapsed();
-        let rate = self.stats.total_packets as f64 / uptime.as_secs_f64();
-
-        println!("\n📊 Receiver Statistics");
-        println!("   Uptime: {:.1} minutes", uptime.as_secs_f64() / 60.0);
-        println!("   Total packets: {}", self.stats.total_packets);
-        println!("   Errors: {}", self.stats.total_errors);
-        println!("   Control active: {}", self.client.is_some());
-        println!("   Avg rate: {:.1} Hz", rate);
-
-        // Show per-client stats
         if let Some(client) = &self.client {
+            let uptime = client.connected_at.elapsed();
+            let rate = self.stats.total_packets as f64 / uptime.as_secs_f64();
+
+            eprintln!("\n📊 Receiver Statistics");
+            eprintln!("   Uptime: {:.1} minutes", uptime.as_secs_f64() / 60.0);
+            eprintln!("   Total packets: {}", self.stats.total_packets);
+            eprintln!("   Errors: {}", self.stats.total_errors);
+            eprintln!("   Control active: {}", self.client.is_some());
+            eprintln!("   Avg rate: {:.1} Hz", rate);
+
             let client_uptime = client.last_seen.elapsed();
-            println!(
-                "   └─ {}: {} packets, {:.1}s ago",
+            eprintln!(
+                "   └─ {}: {} recv, {} lost, {:.1}s ago",
                 client.addr,
                 client.packets_received,
+                client.packets_lost,
                 client_uptime.as_secs_f64()
             );
         }
-        println!();
+        eprintln!();
     }
 }
 
 pub async fn run() -> anyhow::Result<()> {
-    // Normal receiver mode
-    'try_keyboard: {
+    'try_config: {
         if let Some(config_path) = std::env::args().nth(1) {
-            let mappings = match Mappings::from_config_file(PathBuf::from(config_path)) {
-                Ok(mappings) => mappings,
+            let mappings = match KeyboardMouseMappings::from_config_file(PathBuf::from(config_path))
+            {
+                Ok(m) => m,
                 Err(err) => {
                     eprintln!(
-                        "Error while opening config file: {:#} \ntrying gamepad emulation instead..",
+                        "Error while opening config file: {:#}\ntrying gamepad emulation instead..",
                         err
                     );
-                    break 'try_keyboard;
+                    break 'try_config;
                 }
             };
-            let mut receiver = Receiver::<KeyboardDevice>::new().await?;
+            let mut receiver = Receiver::<KeyboardMouseDevice>::new().await?;
             return receiver.run(mappings).await;
         }
     };

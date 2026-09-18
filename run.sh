@@ -1,2 +1,2 @@
 #/bin/bash
-cargo run --no-default-features --features=receiver -- $@
+cargo run --release --no-default-features --features=receiver -- $@
