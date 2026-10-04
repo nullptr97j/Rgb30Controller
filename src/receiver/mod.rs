@@ -19,6 +19,9 @@ mod keyboard;
 mod nintendo;
 mod mouse;
 mod keyboard_mouse;
+mod sony_remote;
+
+use sony_remote::{SonyRemoteDevice, SonyRemoteMappings};
 
 const AXIS_CHANGE_THRESHOLD: i16 = 4;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -350,12 +353,35 @@ impl<V: InputVirtualDevice> Receiver<V> {
 pub async fn run() -> anyhow::Result<()> {
     'try_config: {
         if let Some(config_path) = std::env::args().nth(1) {
-            let mappings = match KeyboardMouseMappings::from_config_file(PathBuf::from(config_path))
-            {
+            let path = PathBuf::from(&config_path);
+
+            // Peek at the first line to detect the config type.
+            let header = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+                .unwrap_or_default();
+
+            if header == "#CRT_REMOTE" {
+                let mappings = match SonyRemoteMappings::from_config_file(path) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!(
+                            "Error opening sony remote config: {:#}\nfalling back to gamepad",
+                            err
+                        );
+                        break 'try_config;
+                    }
+                };
+                let mut receiver = Receiver::<SonyRemoteDevice>::new().await?;
+                return receiver.run(mappings).await;
+            }
+
+            // Otherwise, existing keyboard/mouse path.
+            let mappings = match KeyboardMouseMappings::from_config_file(path) {
                 Ok(m) => m,
                 Err(err) => {
                     eprintln!(
-                        "Error while opening config file: {:#}\ntrying gamepad emulation instead..",
+                        "Error opening config file: {:#}\ntrying gamepad emulation instead..",
                         err
                     );
                     break 'try_config;

@@ -20,6 +20,7 @@ triple_buffer = "9.0.0"
 num-traits = "0.2.19"
 framebuffer = { version = "0.3.1", optional = true }
 ab_glyph = { version = "0.2.32", optional = true}
+serialport = "4.10.1"
 
 [profile.release]
 opt-level = 3
