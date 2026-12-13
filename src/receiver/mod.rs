@@ -13,6 +13,7 @@ use tokio::{
 
 use crate::{
     HEARTBEAT_MS,
+    auth::{Auth, PACKET_LEN},
     back::keyboard_mouse::Mappings as KeyboardMouseMappings,
     rgb30,
 };
@@ -231,23 +232,23 @@ impl VirtualGamepad {
         &mut self,
         report: &rgb30::ControllerReport,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.axis_changed = false;
+        let mut axis_changed = false;
+        for (i, (new, old)) in report
+            .axis
+            .chunks_exact(2)
+            .zip(self.last_report.axis.chunks_exact(2))
+            .enumerate()
+        {
+            axis_changed |= (new[0] as i16 - old[0] as i16).abs() > AXIS_CHANGE_THRESHOLD
+                || (new[1] as i16 - old[1] as i16).abs() > AXIS_CHANGE_THRESHOLD;
+            self.device.sync_analog(i as u8, new[0], new[1])?;
+        }
+        self.axis_changed = axis_changed;
 
         let changed_buttons = self.last_report.buttons.diff(report.buttons);
         if changed_buttons.into_raw() != 0 {
             self.device
                 .sync_keys(self.last_report.buttons, report.buttons)?;
-        }
-
-        let mut report_axis_iter = report.axis.iter();
-        for (i, analog) in self.last_report.clone().axis.chunks(2).enumerate() {
-            for old_axis in analog.iter().copied() {
-                let new_axis = *report_axis_iter.next().unwrap();
-                if (new_axis as i16 - old_axis as i16).abs() > AXIS_CHANGE_THRESHOLD {
-                    self.axis_changed = true;
-                }
-            }
-            self.device.sync_analog(i as u8, analog[0], analog[1])?;
         }
 
         self.device.flush()?;
@@ -347,6 +348,7 @@ struct Receiver {
     menu: Vec<MenuEntry>,
     /// Which menu index is currently active. None means default gamepad.
     current_index: Option<usize>,
+    auth: Auth,
 }
 
 struct ReceiverStats {
@@ -364,7 +366,7 @@ impl ReceiverStats {
 }
 
 impl Receiver {
-    async fn new(menu: Vec<MenuEntry>) -> anyhow::Result<Self> {
+    async fn new(menu: Vec<MenuEntry>, auth: Auth) -> anyhow::Result<Self> {
         let socket = UdpSocket::bind(format!("0.0.0.0:{}", UDP_PORT)).await?;
 
         eprintln!("🎮 Receiver listening on UDP {}", UDP_PORT);
@@ -374,13 +376,13 @@ impl Receiver {
             client: None,
             stats: ReceiverStats::new(),
             menu,
-            current_index: None
+            current_index: None,
+            auth,
         })
     }
 
     async fn run(&mut self) -> anyhow::Result<()> {
-        const REPORT_SIZE: usize = core::mem::size_of::<rgb30::ControllerReport>();
-        let mut buf = [0u8; REPORT_SIZE];
+        let mut buf = [0u8; PACKET_LEN];
 
         let mut cleanup_interval = tokio::time::interval(Duration::from_secs(1));
         cleanup_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -400,8 +402,9 @@ impl Receiver {
         // Spawn the control listener; events arrive on ctrl_rx.
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlEvent>(16);
         let bind_addr = format!("0.0.0.0:{}", CONTROL_PORT);
+        let ctrl_auth = self.auth.clone();
         tokio::spawn(async move {
-            if let Err(e) = control::control_listener(&bind_addr, ctrl_tx).await {
+            if let Err(e) = control::control_listener(&bind_addr, ctrl_tx, ctrl_auth).await {
                 eprintln!("[control] listener exited: {}", e);
             }
         });
@@ -411,7 +414,7 @@ impl Receiver {
                 // --- UDP input ---
                 recv_result = self.socket.recv_from(&mut buf) => {
                     match recv_result {
-                        Ok((size, src)) if size == REPORT_SIZE => {
+                        Ok((size, src)) if size == PACKET_LEN => {
                             self.handle_packet(&buf, src).await?;
                         }
                         Ok((size, src)) => {
@@ -460,14 +463,12 @@ impl Receiver {
         }
     }
 
-    async fn handle_packet(
-        &mut self,
-        buf: &[u8; core::mem::size_of::<rgb30::ControllerReport>()],
-        src: SocketAddr,
-    ) -> anyhow::Result<()> {
+    async fn handle_packet(&mut self, buf: &[u8], src: SocketAddr) -> anyhow::Result<()> {
+        let Some(report) = self.auth.open(buf) else {
+            self.stats.total_errors += 1;
+            return Ok(()); // unauthenticated: no log spam, no reply
+        };
         self.stats.total_packets += 1;
-
-        let report: &rgb30::ControllerReport = bytemuck::from_bytes(buf);
 
         let is_new = match &self.client {
             None => true,
@@ -495,7 +496,7 @@ impl Receiver {
         }
 
         if let Some(client) = &mut self.client {
-            if let Err(e) = client.update(report) {
+            if let Err(e) = client.update(&report) {
                 eprintln!("Error updating client {}: {}", src, e);
                 self.stats.total_errors += 1;
             }
@@ -641,12 +642,16 @@ impl Receiver {
 // --- Entry point -------------------------------------------------------
 
 pub async fn run() -> anyhow::Result<()> {
+    let secret = std::env::var("CONTROLLER_SECRET")
+        .context("Set CONTROLLER_SECRET (same value on the PC and the handheld)")?;
+    let auth = Auth::from_secret(&secret)?;
+
     let menu = build_menu();
     eprintln!("[menu] {} entries loaded from {}", menu.len(), CONFIG_DIR);
     for (i, entry) in menu.iter().enumerate() {
         eprintln!("[menu]   [{}] {}", i, entry.display_name);
     }
 
-    let mut receiver = Receiver::new(menu).await?;
+    let mut receiver = Receiver::new(menu, auth).await?;
     receiver.run().await
 }

@@ -11,6 +11,7 @@ crt_remote = ["serialport"]
 
 [dependencies]
 anyhow = "1.0.102"
+blake3 = { version = "1", default-features = false, features = ["pure"] }
 bytemuck = { version = "1.25.0", features = ["derive", "const_zeroed"] }
 compact_str = "0.9.0"
 evdev = { version = "0.13.2", features = ["tokio"]}

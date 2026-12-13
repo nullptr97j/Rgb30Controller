@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::auth::Auth;
 use crate::protocol::{
     TYPE_APP_EXIT, TYPE_MENU_CLOSE, TYPE_MENU_CONFIRMED, TYPE_MENU_ERROR, TYPE_MENU_LIST, TYPE_MENU_OPEN, TYPE_MENU_SELECT, encode_menu_error, encode_menu_list, read_frame, write_frame
 };
@@ -137,6 +138,7 @@ pub fn scan_config_names(dir: &PathBuf) -> anyhow::Result<Vec<String>> {
 pub async fn control_listener(
     bind_addr: &str,
     events_tx: mpsc::Sender<ControlEvent>,
+    auth: Auth,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -155,9 +157,10 @@ pub async fn control_listener(
 
         eprintln!("[control] connection from {}", peer);
         let events_tx = events_tx.clone();
+        let auth = auth.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, events_tx).await {
+            if let Err(e) = handle_connection(stream, events_tx, auth).await {
                 eprintln!("[control] connection from {} ended: {}", peer, e);
             } else {
                 eprintln!("[control] connection from {} closed", peer);
@@ -169,7 +172,11 @@ pub async fn control_listener(
 async fn handle_connection(
     mut stream: TcpStream,
     events_tx: mpsc::Sender<ControlEvent>,
+    auth: Auth,
 ) -> anyhow::Result<()> {
+    crate::protocol::server_handshake(&mut stream, &auth)
+        .await
+        .context("control handshake failed")?;
     // Each connection has its own reply channel. The main loop uses
     // the sender side (embedded in each ControlEvent) to send responses
     // back, and this task reads from the receiver side and writes them

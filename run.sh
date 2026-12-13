@@ -1,2 +1,2 @@
-#/bin/bash
-cargo run --release --no-default-features --features=receiver -- $@
+#!/usr/bin/env bash
+exec cargo run --release --no-default-features --features=receiver -- "$@"

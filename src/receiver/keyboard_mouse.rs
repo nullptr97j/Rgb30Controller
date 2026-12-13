@@ -207,7 +207,6 @@ impl InputVirtualDevice for KeyboardMouseDevice {
                     }
                 }
                 ButtonMapping::HWheel(direction) => {
-                    println!("Ok what: {}", direction);
                     if pressed {
                         if let Some(mouse) = &mut self.mouse {
                             mouse.queue_hwheel(direction);

@@ -8,6 +8,7 @@ pub struct SenderConfig {
     pub send_rate_hz: u64,
     pub reconnect_interval: Duration,
     pub stats_print_interval: Duration,
+    pub secret: String,
 }
 
 impl SenderConfig {
@@ -17,6 +18,11 @@ impl SenderConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(65);
         let send_rate_hz = send_rate_hz.clamp(30, 200);
+
+        let secret = std::env::var("CONTROLLER_SECRET")
+            .ok()
+            .or_else(|| option_env!("CONTROLLER_SECRET").map(String::from))
+            .context("CONTROLLER_SECRET not found at compile time or runtime")?;
 
         Ok(Self {
             server_addr: {
@@ -39,6 +45,7 @@ impl SenderConfig {
             send_rate_hz,
             reconnect_interval: Duration::from_secs(2),
             stats_print_interval: Duration::from_secs(5),
+            secret,
         })
     }
 }

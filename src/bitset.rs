@@ -179,19 +179,4 @@ impl<B: BitRepr> PackedBitset<B> {
         (self.into_raw() & mask.into_raw()) != B::ZERO
     }
 
-    /// # Safety
-    /// This is safe because:
-    /// - Each `MutBorrowedBit` borrows a disjoint bit within a byte
-    /// - Multiple mutable references to the same byte are to different bits
-    /// - No two `MutBorrowedBit`s can mutate the same bit
-    /// - Bytes are correctly partitioned (8 bits per byte)
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, MutBorrowedBit<'_>)> {
-        let ptr = self.0.as_mut().as_mut_ptr();
-        (0..B::BIT_SIZE).map(move |i| {
-            (i, MutBorrowedBit {
-                byte: unsafe { &mut *ptr.add(i / BITS) },
-                mask: 1 << (i % BITS),
-            })
-        })
-    }
 }

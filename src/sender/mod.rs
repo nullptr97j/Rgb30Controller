@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::Context;
 use tokio::{net::UdpSocket, time::MissedTickBehavior};
-use crate::protocol;
+use crate::{auth::Auth, protocol};
 
 mod config;
 mod device;
@@ -53,10 +53,13 @@ pub struct ControllerSender {
     config: SenderConfig,
     state: Option<ConnectionState>,
     fb: Option<fb::Framebuffer>,
+    auth: Auth,
 }
 
 impl ControllerSender {
     pub fn new(config: SenderConfig) -> anyhow::Result<Self> {
+        let auth = Auth::from_secret(&config.secret)?;
+
         let fb = match fb::Framebuffer::open() {
             Err(err) => {
                 eprintln!(
@@ -75,6 +78,7 @@ impl ControllerSender {
             config,
             state: None,
             fb,
+            auth,
         })
     }
 
@@ -100,7 +104,13 @@ impl ControllerSender {
         let connect_result = tokio::net::TcpStream::connect(&control_addr).await;
 
         let mut stream = match connect_result {
-            Ok(s) => Some(s),
+            Ok(mut s) => match protocol::client_handshake(&mut s, &self.auth).await {
+                Ok(()) => Some(s),
+                Err(e) => {
+                    eprintln!("[menu] handshake failed: {:#}", e);
+                    None
+                }
+            },
             Err(e) => {
                 eprintln!("[menu] connect failed: {}", e);
                 None
@@ -211,7 +221,7 @@ impl ControllerSender {
                         *seq,
                     );
                     if let Some(socket) = &self.socket {
-                        let _ = socket.send(bytemuck::bytes_of(&report)).await;
+                        let _ = socket.send(&self.auth.seal(&report)).await;
                     }
                 }
             }
@@ -302,7 +312,7 @@ impl ControllerSender {
                     let report = self.create_report(to_send, seq);
 
                     if let Some(socket) = &self.socket {
-                        match socket.send(bytemuck::bytes_of(&report)).await {
+                        match socket.send(&self.auth.seal(&report)).await {
                             Ok(_) => {
                                 self.stats.packets_sent += 1;
                                 consecutive_failures = 0;
@@ -445,13 +455,10 @@ impl ControllerSender {
         match UdpSocket::bind("0.0.0.0:0").await {
             Ok(socket) => {
                 if socket.connect(&*self.config.server_addr).await.is_ok() {
+                    let first = self.create_report(report, 0);
+                    let _ = socket.send(&self.auth.seal(&first)).await;
                     self.socket = Some(socket);
                     self.stats.reconnections += 1;
-
-                    if let Some(socket) = &self.socket {
-                        let report = self.create_report(report, 0);
-                        let _ = socket.send(bytemuck::bytes_of(&report));
-                    }
                 }
             }
             Err(e) => {

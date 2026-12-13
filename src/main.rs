@@ -6,6 +6,7 @@ const MAX_HEARTBEAR_FAILURES: i32 = 128;
 mod rgb30;
 mod bitset;
 mod protocol;
+mod auth;
 
 #[cfg(all(feature = "sender", feature = "receiver"))]
 compile_error!("Can't be both 'sender' and 'receiver'.");

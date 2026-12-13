@@ -3,7 +3,6 @@
 # 1. Define directories first
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 GAMEDIR="/roms2/ports/controller"
-CONFDIR="$GAMEDIR/conf/"
 BINARY=controller
 
 # 2. Ensure log directory exists and start logging IMMEDIATELY

@@ -12,11 +12,33 @@
 //! bytes themselves. Frames are capped at `MAX_FRAME_SIZE` to catch
 //! protocol violations early.
 
+use crate::auth::{Auth, NONCE_LEN, TAG_LEN, random_nonce};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// TCP port for the control channel.
 pub const CONTROL_PORT: u16 = 4041;
+
+/// Receiver side: send a nonce, expect its keyed tag back.
+pub async fn server_handshake(stream: &mut TcpStream, auth: &Auth) -> anyhow::Result<()> {
+    let nonce = random_nonce()?;
+    stream.write_all(&nonce).await?;
+    let mut reply = [0u8; TAG_LEN];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut reply)).await??;
+    if !auth.verify(&nonce, &reply) {
+        anyhow::bail!("bad handshake");
+    }
+    Ok(())
+}
+
+/// Sender side: answer the receiver's nonce.
+pub async fn client_handshake(stream: &mut TcpStream, auth: &Auth) -> anyhow::Result<()> {
+    let mut nonce = [0u8; NONCE_LEN];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut nonce)).await??;
+    stream.write_all(&auth.tag(&nonce)).await?;
+    Ok(())
+}
 
 /// Maximum accepted frame size. Anything larger is a bug or attack;
 /// the connection is closed rather than allocating for it.

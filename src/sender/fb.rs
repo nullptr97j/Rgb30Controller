@@ -21,7 +21,7 @@ fn read_u32(path: &str) -> anyhow::Result<u32> {
 }
 
 const CHARACTERS: &str =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789;:_[]*+-/!?=()#\"$%&|<>,{}";
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789;:._[]*+-/!?=()#\"$%&|<>,{}";
 
 impl Framebuffer {
     pub fn open() -> anyhow::Result<Self> {
@@ -188,6 +188,9 @@ impl Framebuffer {
                         ch.height as _
                     );
                     x += ch.width as i32 + 2;
+                }
+                else if ch == ' ' {
+                    x += 16;
                 }
             }
             self.font_chars = Some(font_chars);
