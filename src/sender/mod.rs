@@ -1,68 +1,40 @@
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::Context;
-use compact_str::CompactString;
-use evdev::{EventStream, EventSummary};
 use tokio::{net::UdpSocket, time::MissedTickBehavior};
+use crate::protocol;
 
+mod config;
+mod device;
 mod fb;
+mod input;
+mod menu;
+mod menu_input;
+mod state;
 mod text;
 
-use crate::{HEARTBEAT_MS, MAX_HEARTBEAR_FAILURES, rgb30};
+use crate::{
+    HEARTBEAT_MS, MAX_HEARTBEAR_FAILURES,
+    back::menu_input::MenuShared,
+    rgb30,
+};
+
+use config::SenderConfig;
+use device::find_gamepad_device;
+use input::InputSender;
+use menu::{MenuAction, MenuState};
+use state::ConnectionState;
 
 const STALE_INPUT_TIMEOUT: Duration = Duration::from_millis(250);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionState {
-    #[default]
-    Waiting,
-    Connected,
-    Disconnected,
-}
-
-impl ConnectionState {
-    fn color(self) -> (u8, u8, u8) {
-        match self {
-            Self::Waiting => (200, 140, 0),     // amber
-            Self::Connected => (0, 200, 0),     // green
-            Self::Disconnected => (200, 0, 0),  // red
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Waiting => "WAITING",
-            Self::Connected => "CONNECTED",
-            Self::Disconnected => "DISCONNECTED",
-        }
-    }
-}
-
-// --- Sender ------------------------------------------------------------
-
-pub struct ControllerSender {
-    socket: Option<UdpSocket>,
-    server_addr: CompactString,
-    stats: SenderStats,
-    config: SenderConfig,
-    state: Option<ConnectionState>,
-    fb: Option<fb::Framebuffer>,
-}
-
-pub struct SenderConfig {
-    server_addr: CompactString,
-    send_rate_hz: u64,
-    reconnect_interval: Duration,
-    stats_print_interval: Duration,
-}
+// --- Stats -------------------------------------------------------------
 
 #[derive(Default)]
 struct SenderStats {
@@ -72,144 +44,15 @@ struct SenderStats {
     last_packet_time: Option<Instant>,
 }
 
-fn find_gamepad_device() -> anyhow::Result<PathBuf> {
-    let entries = std::fs::read_dir("/dev/input").context("Failed to read /dev/input directory")?;
+// --- Controller sender (main loop) -------------------------------------
 
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-
-        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-            if file_name.starts_with("event") {
-                if let Ok(device) = evdev::Device::open(&path) {
-                    if let Some(name) = device.name() {
-                        let name_lower = name.to_lowercase();
-                        if name_lower.contains("joystick")
-                            || name_lower.contains("joypad")
-                            || name_lower.contains("gamepad")
-                            || name_lower.contains("adc-jack")
-                        {
-                            eprintln!(
-                                "🎯 Dynamically found gamepad: {} ({})",
-                                name,
-                                path.display()
-                            );
-                            return Ok(path);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "No matching gamepad device found in /dev/input/"
-    ))
-}
-
-impl SenderConfig {
-    fn new() -> anyhow::Result<Self> {
-        let send_rate_hz = std::env::var("SEND_RATE_HZ")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(65);
-        let send_rate_hz = send_rate_hz.clamp(30, 200);
-
-        Ok(Self {
-            server_addr: {
-                let pc_addr =
-                    std::env::var("PC_ADDR").map(|addr| CompactString::from_string_buffer(addr));
-                match pc_addr {
-                    Ok(pc_addr) => pc_addr,
-                    Err(err) => {
-                        let pc_addr = option_env!("PC_ADDR");
-                        if let Some(pc_addr) = pc_addr {
-                            CompactString::const_new(pc_addr)
-                        } else {
-                            return Err(err).with_context(|| {
-                                "Unable to find PC_ADDR envvar at either compile time and runtime."
-                            });
-                        }
-                    }
-                }
-            },
-            send_rate_hz,
-            reconnect_interval: Duration::from_secs(2),
-            stats_print_interval: Duration::from_secs(5),
-        })
-    }
-}
-
-use triple_buffer::Input as TbInput;
-pub struct InputSender {
-    input: TbInput<rgb30::ControllerReport>,
-    state: rgb30::ControllerReport,
-    quit_requested: Arc<AtomicBool>,
-    event_stream: EventStream,
-    publish_counter: Arc<AtomicU64>,
-}
-
-impl InputSender {
-    fn check_exit_combo(&self) -> bool {
-        const SELECT_MASK: u16 = 1 << 8;
-        const START_MASK: u16 = 1 << 9;
-        const EXIT_MASK: u16 = SELECT_MASK | START_MASK;
-        (self.state.buttons.into_raw() & EXIT_MASK) == EXIT_MASK
-    }
-
-    #[inline]
-    pub fn send_state(&mut self) {
-        *self.input.input_buffer_mut() = self.state;
-        self.input.publish();
-        self.publish_counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub async fn run(mut self) {
-        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        keepalive.tick().await;
-
-        loop {
-            tokio::select! {
-                biased;
-
-                event = self.event_stream.next_event() => {
-                    let Ok(event) = event else {
-                        eprintln!("Device error, exiting...");
-                        self.quit_requested.store(true, Ordering::SeqCst);
-                        return;
-                    };
-
-                    match event.destructure() {
-                        EventSummary::Key(_, key_type, value) => {
-                            if let Some(key) = rgb30::Key::from_keycode(key_type) {
-                                self.state.buttons.set(key as usize, value != 0);
-                                self.send_state();
-
-                                if self.check_exit_combo() {
-                                    eprintln!("Exit combo hit, exiting...");
-                                    self.quit_requested.store(true, Ordering::SeqCst);
-                                    return;
-                                }
-                            }
-                        }
-                        EventSummary::AbsoluteAxis(_, axis_type, value) => {
-                            if let Some(axis) = rgb30::Axis::from_axis_code(axis_type) {
-                                self.state.axis[axis as usize] =
-                                    (value as f32 / rgb30::JOY_RANGE as f32 * 127.0) as i8;
-                                self.send_state();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                _ = keepalive.tick() => {
-                    self.send_state();
-                }
-            }
-        }
-    }
+pub struct ControllerSender {
+    socket: Option<UdpSocket>,
+    server_addr: compact_str::CompactString,
+    stats: SenderStats,
+    config: SenderConfig,
+    state: Option<ConnectionState>,
+    fb: Option<fb::Framebuffer>,
 }
 
 impl ControllerSender {
@@ -235,28 +78,169 @@ impl ControllerSender {
         })
     }
 
+    async fn run_menu(
+        &mut self,
+        menu: &Arc<MenuShared>,
+        send_interval: &mut tokio::time::Interval,
+        output: &mut triple_buffer::Output<rgb30::ControllerReport>,
+        seq: &mut u16,
+    ) -> anyhow::Result<()> {
+        let host = self
+            .config
+            .server_addr
+            .split(':')
+            .next()
+            .unwrap_or("127.0.0.1");
+        let control_addr = format!("{}:{}", host, protocol::CONTROL_PORT);
+
+        eprintln!("[menu] connecting to {}", control_addr);
+
+        // Try to connect. On failure, fall through to an "offline menu"
+        // that only supports cancel and quit.
+        let connect_result = tokio::net::TcpStream::connect(&control_addr).await;
+
+        let mut stream = match connect_result {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("[menu] connect failed: {}", e);
+                None
+            }
+        };
+
+        // If we connected, do the MENU_OPEN / MENU_LIST exchange.
+        let names: Vec<String> = if let Some(s) = &mut stream {
+            match protocol::write_frame(s, protocol::TYPE_MENU_OPEN, &[]).await {
+                Ok(()) => match protocol::read_frame(s).await {
+                    Ok(Some((type_byte, payload))) if type_byte == protocol::TYPE_MENU_LIST => {
+                        match protocol::decode_menu_list(&payload) {
+                            Ok(names) => names,
+                            Err(e) => {
+                                eprintln!("[menu] decode failed: {:#}", e);
+                                vec!["(invalid MENU_LIST)".to_string()]
+                            }
+                        }
+                    }
+                    Ok(Some((type_byte, _))) => {
+                        eprintln!("[menu] unexpected response 0x{:02X}", type_byte);
+                        vec!["(unexpected response)".to_string()]
+                    }
+                    Ok(None) => vec!["(connection closed)".to_string()],
+                    Err(e) => {
+                        eprintln!("[menu] read failed: {:#}", e);
+                        vec!["(read failed)".to_string()]
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[menu] write failed: {:#}", e);
+                    vec!["(write failed)".to_string()]
+                }
+            }
+        } else {
+            vec!["No connection to receiver".to_string()]
+        };
+
+        let online = stream.is_some();
+        let mut state = MenuState::new(names);
+
+        // If we're offline, mark the entries as non-selectable by removing
+        // the cursor's ability to do anything on confirm.
+        self.draw_menu(&state);
+
+        loop {
+            if let Some(ev) = menu.pop_event() {
+                match state.handle(ev) {
+                    MenuAction::None => {}
+                    MenuAction::Redraw => self.draw_menu(&state),
+                    MenuAction::Confirm(idx) => {
+                        if online {
+                            // Existing MENU_SELECT logic.
+                            if let Some(s) = &mut stream {
+                                eprintln!("[menu] selecting index {}", idx);
+                                protocol::write_frame(s, protocol::TYPE_MENU_SELECT, &[idx as u8])
+                                    .await?;
+
+                                let (type_byte, payload) = protocol::read_frame(s)
+                                    .await?
+                                    .ok_or_else(|| anyhow::anyhow!("receiver closed"))?;
+
+                                match type_byte {
+                                    protocol::TYPE_MENU_CONFIRMED => {
+                                        eprintln!("[menu] confirmed {}", payload[0]);
+                                    }
+                                    protocol::TYPE_MENU_ERROR => {
+                                        let msg = protocol::decode_menu_error(&payload)
+                                            .unwrap_or_else(|_| "unknown".into());
+                                        eprintln!("[menu] error: {}", msg);
+                                    }
+                                    other => eprintln!("[menu] unexpected 0x{:02X}", other),
+                                }
+                            }
+                        } else {
+                            eprintln!("[menu] confirm ignored: offline");
+                        }
+                        menu.in_menu.store(false, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    MenuAction::Cancel => {
+                        eprintln!("[menu] cancel");
+                        if let Some(s) = &mut stream {
+                            let _ = protocol::write_frame(s, protocol::TYPE_MENU_CLOSE, &[]).await;
+                        }
+                        menu.in_menu.store(false, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    MenuAction::Quit => {
+                        eprintln!("[menu] quit");
+                        if let Some(s) = &mut stream {
+                            let _ = protocol::write_frame(s, protocol::TYPE_APP_EXIT, &[]).await;
+                        }
+                        menu.quit_requested.store(true, Ordering::SeqCst);
+                        menu.in_menu.store(false, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                _ = send_interval.tick() => {
+                    output.update();
+                    *seq = seq.wrapping_add(1);
+                    let report = self.create_report(
+                        rgb30::ControllerReport::default(),
+                        *seq,
+                    );
+                    if let Some(socket) = &self.socket {
+                        let _ = socket.send(bytemuck::bytes_of(&report)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_menu(&mut self, state: &MenuState) {
+        if let Some(fb) = &mut self.fb {
+            let _ = fb.draw_menu(&state.names, state.cursor);
+        }
+    }
+
     pub async fn run(&mut self, device_path: &str) -> anyhow::Result<()> {
         eprintln!("🎮 RGB30 Controller Sender (framebuffer)");
         eprintln!("📡 Target: {}", self.config.server_addr);
         eprintln!("📊 Send rate: {} Hz", self.config.send_rate_hz);
-        eprintln!("🔌 Press Select+Start to exit");
+        eprintln!("🔌 Press Select+Start to open the menu");
 
         let event_stream = evdev::Device::open(device_path)?.into_event_stream()?;
-        let quit_requested = Arc::new(AtomicBool::new(false));
+        let menu = Arc::new(MenuShared::new());
         let publish_counter = Arc::new(AtomicU64::new(0));
         let (input, mut output) = triple_buffer::triple_buffer(&rgb30::ControllerReport::default());
 
-        let thread_quit_requested = quit_requested.clone();
+        let thread_menu = menu.clone();
         let thread_publish_counter = publish_counter.clone();
 
         let event_thread = tokio::spawn(async move {
-            let input_sender = InputSender {
-                input,
-                quit_requested: thread_quit_requested,
-                state: rgb30::ControllerReport::default(),
-                event_stream,
-                publish_counter: thread_publish_counter,
-            };
+            let input_sender =
+                InputSender::new(input, thread_menu, event_stream, thread_publish_counter);
             input_sender.run().await
         });
 
@@ -270,6 +254,11 @@ impl ControllerSender {
 
         let mut heartbeat_interval = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
 
+        let mut menu_check = tokio::time::interval(Duration::from_millis(50));
+        menu_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_in_menu = false;
+        let mut menu_state: Option<MenuState> = None;
+
         let mut seq: u16 = 0;
         let mut consecutive_failures = 0;
         let mut heartbeat_failures = 0;
@@ -280,7 +269,14 @@ impl ControllerSender {
         let mut heartbeat_buf = [0; 4];
 
         'main_loop: loop {
+            // Fast shutdown check between iterations.
+            if menu.quit_requested.load(Ordering::SeqCst) {
+                eprintln!("[main] shutting down");
+                break 'main_loop;
+            }
+
             tokio::select! {
+                // --- Send interval ---
                 _ = send_interval.tick() => {
                     output.update();
                     let current = *output.output_buffer();
@@ -291,8 +287,12 @@ impl ControllerSender {
                         last_fresh_publish = Instant::now();
                     }
 
+                    // Send a neutral report when the menu is open OR when
+                    // the input is stale. This keeps the receiver's client
+                    // timeout from firing while avoiding stale held input.
+                    let in_menu = menu.in_menu.load(Ordering::Relaxed);
                     let stale = last_fresh_publish.elapsed() > STALE_INPUT_TIMEOUT;
-                    let to_send = if stale {
+                    let to_send = if in_menu || stale {
                         rgb30::ControllerReport::default()
                     } else {
                         current
@@ -323,7 +323,53 @@ impl ControllerSender {
                     }
                 }
 
+                // --- Menu check ---
+                _ = menu_check.tick() => {
+                    let in_menu = menu.in_menu.load(Ordering::Relaxed);
+
+                    if in_menu && !last_in_menu {
+                        eprintln!("[main] entering menu mode");
+
+                        // Show a placeholder while connecting.
+                        if let Some(fb) = &mut self.fb {
+                            let _ = fb.draw_menu(&["Connecting...".to_string()], 0);
+                        }
+
+                        if let Err(e) = self
+                            .run_menu(&menu, &mut send_interval, &mut output, &mut seq)
+                            .await
+                        {
+                            eprintln!("[menu] error: {:#}", e);
+                            menu.in_menu.store(false, Ordering::SeqCst);
+                        }
+
+                        // Restore the status display.
+                        if let Some(current) = self.state {
+                            let (r, g, b) = current.color();
+                            if let Some(fb) = &mut self.fb {
+                                let _ = fb.draw_status(r, g, b, current.label());
+                            }
+                        }
+                    }
+
+                    last_in_menu = in_menu;
+
+                    if menu.quit_requested.load(Ordering::SeqCst) {
+                        break 'main_loop;
+                    }
+                }
+
+                // --- Heartbeat ---
                 _ = heartbeat_interval.tick() => {
+                    if menu.in_menu.load(Ordering::Relaxed) {
+                        // In menu mode we still send UDP keepalives, but we
+                        // don't require the receiver to reply. Reset the
+                        // counter so the connection is healthy when the menu
+                        // closes.
+                        heartbeat_failures = 0;
+                        continue;
+                    }
+
                     if let Some(socket) = &self.socket {
                         let mut got_reply = false;
                         while socket.try_recv_from(&mut heartbeat_buf).is_ok() {
@@ -332,7 +378,6 @@ impl ControllerSender {
 
                         if got_reply {
                             heartbeat_failures = 0;
-                            // Any successful reply confirms the link.
                             if self.state != Some(ConnectionState::Connected) {
                                 eprintln!("✅ Connected to {}", self.config.server_addr);
                                 self.switch_state(ConnectionState::Connected);
@@ -343,13 +388,11 @@ impl ControllerSender {
                             if heartbeat_failures >= MAX_HEARTBEAR_FAILURES {
                                 match self.state {
                                     Some(ConnectionState::Connected) => {
-                                        eprintln!("🔴 Too many heartbeat failures, disconnecting...");
+                                        eprintln!(
+                                            "🔴 Too many heartbeat failures, disconnecting..."
+                                        );
                                         self.socket = None;
                                         self.switch_state(ConnectionState::Disconnected);
-                                    }
-                                    Some(ConnectionState::Waiting) => {
-                                        // Never confirmed a link; just retry.
-                                        self.socket = None;
                                     }
                                     _ => {
                                         self.socket = None;
@@ -359,20 +402,17 @@ impl ControllerSender {
                             }
                         }
                     }
-
-                    if quit_requested.load(Ordering::SeqCst) {
-                        break 'main_loop;
-                    }
                 }
 
+                // --- Reconnect ---
                 _ = reconnect_interval.tick(), if self.socket.is_none() => {
                     self.try_connect(*output.output_buffer()).await;
                 }
             }
         }
+
         event_thread.await?;
 
-        // Blank the screen on exit
         if let Some(fb) = &mut self.fb {
             fb.clear();
         }
@@ -388,23 +428,16 @@ impl ControllerSender {
         eprintln!("[state] {:?}", new_state);
         self.state = Some(new_state);
 
-        match &mut self.fb {
-            Some(fb) => {
-                let (r, g, b) = new_state.color();
-                let label = new_state.label();
-                if let Err(e) = fb.draw_status(r, g, b, label) {
-                    eprintln!("⚠️  Framebuffer draw failed: {}", e);
-                }
-            }
-            None => {
-                // Headless mode; state is already in the log.
+        if let Some(fb) = &mut self.fb {
+            let (r, g, b) = new_state.color();
+            let label = new_state.label();
+            if let Err(e) = fb.draw_status(r, g, b, label) {
+                eprintln!("⚠️  Framebuffer draw failed: {}", e);
             }
         }
     }
 
     async fn try_connect(&mut self, report: rgb30::ControllerReport) {
-        // Actively reconnecting means we're in the "trying" state.
-        // Only skip this if we somehow already think we're connected.
         if self.state != Some(ConnectionState::Connected) {
             self.switch_state(ConnectionState::Waiting);
         }
@@ -436,6 +469,8 @@ impl ControllerSender {
         }
     }
 }
+
+// --- Entry point -------------------------------------------------------
 
 pub async fn run() -> anyhow::Result<()> {
     let mut controller_sender = ControllerSender::new(SenderConfig::new()?)

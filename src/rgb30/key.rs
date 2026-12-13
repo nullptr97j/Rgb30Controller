@@ -70,8 +70,8 @@ impl Key {
 
     pub fn to_keycode(self: Self) -> Option<KeyCode> {
         match self {
-            Self::B => Some(KeyCode::BTN_SOUTH),
             Self::A => Some(KeyCode::BTN_EAST),
+            Self::B => Some(KeyCode::BTN_SOUTH),
             Self::X => Some(KeyCode::BTN_NORTH),
             Self::Y => Some(KeyCode::BTN_WEST),
             Self::L1 => Some(KeyCode::BTN_TL),
@@ -91,10 +91,10 @@ impl Key {
 
     pub fn from_keycode(code: KeyCode) -> Option<Key> {
         match code {
-            KeyCode::BTN_SOUTH  => Some(Key::B),
-            KeyCode::BTN_EAST   => Some(Key::A),
-            KeyCode::BTN_NORTH  => Some(Key::X),
-            KeyCode::BTN_WEST   => Some(Key::Y),
+            KeyCode::BTN_EAST  => Some(Key::A),
+            KeyCode::BTN_SOUTH => Some(Key::B),
+            KeyCode::BTN_NORTH => Some(Key::X),
+            KeyCode::BTN_WEST  => Some(Key::Y),
 
             KeyCode::BTN_TL  => Some(Key::L1),
             KeyCode::BTN_TR  => Some(Key::R1),

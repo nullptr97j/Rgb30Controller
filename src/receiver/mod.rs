@@ -5,33 +5,49 @@ use std::{
 };
 
 use anyhow::Context;
-use tokio::{net::UdpSocket, time::MissedTickBehavior};
-
-use crate::{
-    HEARTBEAT_MS, back::{
-        gamepad::GamepadDevice,
-        keyboard_mouse::{KeyboardMouseDevice, Mappings as KeyboardMouseMappings}
-    }, rgb30
+use tokio::{
+    net::UdpSocket,
+    sync::mpsc,
+    time::MissedTickBehavior,
 };
 
+use crate::{
+    HEARTBEAT_MS,
+    back::keyboard_mouse::Mappings as KeyboardMouseMappings,
+    rgb30,
+};
+
+mod control;
 mod gamepad;
 mod keyboard;
-mod nintendo;
-mod mouse;
 mod keyboard_mouse;
+mod mouse;
+
+mod nintendo;
+mod xbox;
+
+#[cfg(feature = "crt_remote")]
 mod sony_remote;
 
+use control::{ControlEvent, ServerMessage};
+use keyboard_mouse::KeyboardMouseDevice;
+
+#[cfg(feature = "crt_remote")]
 use sony_remote::{SonyRemoteDevice, SonyRemoteMappings};
 
 const AXIS_CHANGE_THRESHOLD: i16 = 4;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
-const PORT: u16 = 4040;
+const UDP_PORT: u16 = 4040;
+const CONTROL_PORT: u16 = 4041;
+const CONFIG_DIR: &str = "./confs";
 
-/// Only log packet loss every N occurrences to avoid flooding stderr
+/// Only log packet loss every N occurrences to avoid flooding stderr.
 const LOSS_LOG_THROTTLE: u64 = 32;
 
+// --- Trait -------------------------------------------------------------
+
 pub trait InputVirtualDevice: Sized {
-    type Builder: Clone;
+    type Builder: Clone + 'static;
 
     fn build(b: Self::Builder) -> anyhow::Result<Self>;
     fn sync_keys(&mut self, old_keys: rgb30::KeySet, new_keys: rgb30::KeySet)
@@ -40,25 +56,170 @@ pub trait InputVirtualDevice: Sized {
     fn flush(&mut self) -> anyhow::Result<()>;
 
     /// Called at a high rate by the receiver to emit time-based motion.
-    /// Default is a no-op for devices that don't need it.
     fn tick_motion(&mut self, _dt_micros: u32) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Called when the active client disconnects. Devices that maintain
-    /// cross-packet state (motion accumulators, stored stick positions)
-    /// should reset it here so a stale value doesn't keep driving output.
+    /// Called when the active client disconnects.
     fn on_client_disconnect(&mut self) {}
 }
 
-struct VirtualGamepad<V: InputVirtualDevice> {
-    device: V,
+// --- Device wrapper ----------------------------------------------------
+
+#[derive(Clone)]
+pub enum DeviceConfig {
+    Gamepad,
+    KeyboardMouse(KeyboardMouseMappings),
+    #[cfg(feature = "crt_remote")]
+    SonyRemote(SonyRemoteMappings),
+}
+
+pub enum AnyVirtualDevice {
+    Gamepad(xbox::XboxController),
+    KeyboardMouse(KeyboardMouseDevice),
+    #[cfg(feature = "crt_remote")]
+    SonyRemote(SonyRemoteDevice),
+}
+
+impl InputVirtualDevice for AnyVirtualDevice {
+    type Builder = DeviceConfig;
+
+    fn build(cfg: DeviceConfig) -> anyhow::Result<Self> {
+        match cfg {
+            DeviceConfig::Gamepad => {
+                Ok(Self::Gamepad(xbox::XboxController::build(())?))
+            }
+            DeviceConfig::KeyboardMouse(m) => {
+                Ok(Self::KeyboardMouse(KeyboardMouseDevice::build(m)?))
+            }
+            #[cfg(feature = "crt_remote")]
+            DeviceConfig::SonyRemote(m) => {
+                Ok(Self::SonyRemote(SonyRemoteDevice::build(m)?))
+            }
+        }
+    }
+
+    fn sync_keys(&mut self, old: rgb30::KeySet, new: rgb30::KeySet) -> anyhow::Result<()> {
+        match self {
+            Self::Gamepad(d) => d.sync_keys(old, new),
+            Self::KeyboardMouse(d) => d.sync_keys(old, new),
+            #[cfg(feature = "crt_remote")]
+            Self::SonyRemote(d) => d.sync_keys(old, new),
+        }
+    }
+
+    fn sync_analog(&mut self, idx: u8, x: i8, y: i8) -> anyhow::Result<()> {
+        match self {
+            Self::Gamepad(d) => d.sync_analog(idx, x, y),
+            Self::KeyboardMouse(d) => d.sync_analog(idx, x, y),
+            #[cfg(feature = "crt_remote")]
+            Self::SonyRemote(d) => d.sync_analog(idx, x, y),
+        }
+    }
+
+    fn flush(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Gamepad(d) => d.flush(),
+            Self::KeyboardMouse(d) => d.flush(),
+            #[cfg(feature = "crt_remote")]
+            Self::SonyRemote(d) => d.flush(),
+        }
+    }
+
+    fn tick_motion(&mut self, dt_micros: u32) -> anyhow::Result<()> {
+        match self {
+            Self::Gamepad(d) => d.tick_motion(dt_micros),
+            Self::KeyboardMouse(d) => d.tick_motion(dt_micros),
+            #[cfg(feature = "crt_remote")]
+            Self::SonyRemote(d) => d.tick_motion(dt_micros),
+        }
+    }
+
+    fn on_client_disconnect(&mut self) {
+        match self {
+            Self::Gamepad(d) => d.on_client_disconnect(),
+            Self::KeyboardMouse(d) => d.on_client_disconnect(),
+            #[cfg(feature = "crt_remote")]
+            Self::SonyRemote(d) => d.on_client_disconnect(),
+        }
+    }
+}
+
+// --- Config loading ----------------------------------------------------
+
+/// A menu entry: the display name and the config it activates.
+#[derive(Clone)]
+struct MenuEntry {
+    /// Display name sent to the sender. Entry 0 is always "(default gamepad)".
+    display_name: String,
+    config: DeviceConfig,
+}
+
+/// Scan `./confs/` and build the menu list. The first entry is always
+/// the synthetic "(default gamepad)" that maps to plain gamepad emulation.
+fn build_menu() -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry {
+        display_name: "(default gamepad)".to_string(),
+        config: DeviceConfig::Gamepad,
+    }];
+
+    let dir = PathBuf::from(CONFIG_DIR);
+    let names = match control::scan_config_names(&dir) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("[menu] failed to scan {}: {}", CONFIG_DIR, e);
+            return entries;
+        }
+    };
+
+    for name in names {
+        let path = dir.join(&name);
+        match load_config(&path) {
+            Ok(config) => entries.push(MenuEntry {
+                display_name: name,
+                config,
+            }),
+            Err(e) => {
+                eprintln!("[menu] skipping {}: {}", name, e);
+            }
+        }
+    }
+
+    entries
+}
+
+/// Load a config file and dispatch to the correct parser based on the
+/// first-line header marker.
+fn load_config(path: &PathBuf) -> anyhow::Result<DeviceConfig> {
+    let header = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .unwrap_or_default();
+
+    if header == "#CRT_REMOTE" {
+        #[cfg(feature = "crt_remote")] {
+            let m = SonyRemoteMappings::from_config_file(path.clone())?;
+            Ok(DeviceConfig::SonyRemote(m))
+        }
+        #[cfg(not(feature = "crt_remote"))] {
+            anyhow::bail!("'crt_remote' feature not enabled, the '{}' configuration file cannot be used as a remote", path.display())
+        }
+    } else {
+        let m = KeyboardMouseMappings::from_config_file(path.clone())?;
+        Ok(DeviceConfig::KeyboardMouse(m))
+    }
+}
+
+// --- Virtual gamepad / client ------------------------------------------
+
+struct VirtualGamepad {
+    device: AnyVirtualDevice,
     last_report: rgb30::ControllerReport,
     axis_changed: bool,
 }
 
-impl<V: InputVirtualDevice> VirtualGamepad<V> {
-    fn new(device: V) -> anyhow::Result<Self> {
+impl VirtualGamepad {
+    fn new(device: AnyVirtualDevice) -> anyhow::Result<Self> {
         Ok(Self {
             device,
             last_report: rgb30::ControllerReport::default(),
@@ -73,23 +234,19 @@ impl<V: InputVirtualDevice> VirtualGamepad<V> {
         self.axis_changed = false;
 
         let changed_buttons = self.last_report.buttons.diff(report.buttons);
-
         if changed_buttons.into_raw() != 0 {
             self.device
                 .sync_keys(self.last_report.buttons, report.buttons)?;
         }
 
         let mut report_axis_iter = report.axis.iter();
-
         for (i, analog) in self.last_report.clone().axis.chunks(2).enumerate() {
             for old_axis in analog.iter().copied() {
                 let new_axis = *report_axis_iter.next().unwrap();
-
                 if (new_axis as i16 - old_axis as i16).abs() > AXIS_CHANGE_THRESHOLD {
                     self.axis_changed = true;
                 }
             }
-
             self.device.sync_analog(i as u8, analog[0], analog[1])?;
         }
 
@@ -99,8 +256,9 @@ impl<V: InputVirtualDevice> VirtualGamepad<V> {
     }
 }
 
-struct Client<V: InputVirtualDevice> {
-    gamepad: VirtualGamepad<V>,
+struct Client {
+    gamepad: VirtualGamepad,
+    config: DeviceConfig,
     connected_at: Instant,
     last_seen: Instant,
     packets_received: u64,
@@ -109,10 +267,14 @@ struct Client<V: InputVirtualDevice> {
     addr: SocketAddr,
 }
 
-impl<V: InputVirtualDevice> Client<V> {
-    fn new(addr: SocketAddr, device: V) -> anyhow::Result<Self> {
+impl Client {
+    fn new(addr: SocketAddr, config: DeviceConfig) -> anyhow::Result<Self> {
+        let device = AnyVirtualDevice::build(config.clone())
+            .with_context(|| "Failed to build device")?;
+
         Ok(Self {
             gamepad: VirtualGamepad::new(device)?,
+            config,
             connected_at: Instant::now(),
             last_seen: Instant::now(),
             packets_received: 0,
@@ -120,6 +282,20 @@ impl<V: InputVirtualDevice> Client<V> {
             last_seq: 0,
             addr,
         })
+    }
+
+    /// Swap to a different device without dropping the client. This is
+    /// used by the menu system when a new config is selected.
+    fn switch_device(&mut self, config: DeviceConfig) -> anyhow::Result<()> {
+        let device = AnyVirtualDevice::build(config.clone())
+            .with_context(|| "Failed to build new device")?;
+
+        // Reset the virtual gamepad state so the new device starts clean.
+        self.gamepad = VirtualGamepad::new(device)?;
+        self.config = config;
+
+        eprintln!("[client] switched device");
+        Ok(())
     }
 
     fn update(
@@ -131,13 +307,9 @@ impl<V: InputVirtualDevice> Client<V> {
 
         let delta = report.seq.wrapping_sub(self.last_seq);
 
-        // Duplicate (same seq as last)
         if delta == 0 && self.packets_received > 0 {
             return Ok(());
         }
-
-        // Out of order (old packet arriving late)
-        // A forward distance > 32768 means it's actually a backward step in the 16-bit space
         if delta > 32768 && self.packets_received > 0 {
             self.packets_lost += 1;
             return Ok(());
@@ -154,7 +326,6 @@ impl<V: InputVirtualDevice> Client<V> {
             };
             if lost < 256 {
                 self.packets_lost += lost as u64;
-
                 if lost > 16 {
                     eprintln!("⚠️  Lost {} packets", lost);
                 }
@@ -166,10 +337,16 @@ impl<V: InputVirtualDevice> Client<V> {
     }
 }
 
-struct Receiver<V: InputVirtualDevice> {
+// --- Receiver ----------------------------------------------------------
+
+struct Receiver {
     socket: UdpSocket,
-    client: Option<Client<V>>,
+    client: Option<Client>,
     stats: ReceiverStats,
+    /// Current menu (scanned at startup and refreshed on MENU_OPEN).
+    menu: Vec<MenuEntry>,
+    /// Which menu index is currently active. None means default gamepad.
+    current_index: Option<usize>,
 }
 
 struct ReceiverStats {
@@ -178,7 +355,7 @@ struct ReceiverStats {
 }
 
 impl ReceiverStats {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             total_packets: 0,
             total_errors: 0,
@@ -186,21 +363,22 @@ impl ReceiverStats {
     }
 }
 
-impl<V: InputVirtualDevice> Receiver<V> {
-    async fn new() -> anyhow::Result<Self> {
-        let socket = UdpSocket::bind(format!("0.0.0.0:{}", PORT)).await?;
+impl Receiver {
+    async fn new(menu: Vec<MenuEntry>) -> anyhow::Result<Self> {
+        let socket = UdpSocket::bind(format!("0.0.0.0:{}", UDP_PORT)).await?;
 
-        eprintln!("🎮 Receiver listening on port {}", PORT);
-        eprintln!("📡 Waiting for RGB30 controller...");
+        eprintln!("🎮 Receiver listening on UDP {}", UDP_PORT);
 
         Ok(Self {
             socket,
             client: None,
             stats: ReceiverStats::new(),
+            menu,
+            current_index: None
         })
     }
 
-    async fn run(&mut self, device_builder: V::Builder) -> anyhow::Result<()> {
+    async fn run(&mut self) -> anyhow::Result<()> {
         const REPORT_SIZE: usize = core::mem::size_of::<rgb30::ControllerReport>();
         let mut buf = [0u8; REPORT_SIZE];
 
@@ -210,8 +388,6 @@ impl<V: InputVirtualDevice> Receiver<V> {
         let mut stats_interval = tokio::time::interval(Duration::from_secs(10));
         stats_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        // Lower frequency: 500ms instead of 100ms. Receiver already has
-        // a 5s client timeout as a backstop, so this is plenty.
         let mut heartbeat_interval =
             tokio::time::interval(Duration::from_millis(HEARTBEAT_MS.max(500)));
         heartbeat_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -221,12 +397,22 @@ impl<V: InputVirtualDevice> Receiver<V> {
 
         let mut last_motion_tick = Instant::now();
 
+        // Spawn the control listener; events arrive on ctrl_rx.
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlEvent>(16);
+        let bind_addr = format!("0.0.0.0:{}", CONTROL_PORT);
+        tokio::spawn(async move {
+            if let Err(e) = control::control_listener(&bind_addr, ctrl_tx).await {
+                eprintln!("[control] listener exited: {}", e);
+            }
+        });
+
         loop {
             tokio::select! {
+                // --- UDP input ---
                 recv_result = self.socket.recv_from(&mut buf) => {
                     match recv_result {
                         Ok((size, src)) if size == REPORT_SIZE => {
-                            self.handle_packet(&buf, src, &device_builder).await?;
+                            self.handle_packet(&buf, src).await?;
                         }
                         Ok((size, src)) => {
                             eprintln!("Invalid packet size {} from {}", size, src);
@@ -239,6 +425,12 @@ impl<V: InputVirtualDevice> Receiver<V> {
                     }
                 }
 
+                // --- Control channel ---
+                Some(event) = ctrl_rx.recv() => {
+                    self.handle_control(event).await;
+                }
+
+                // --- Periodic tasks ---
                 _ = cleanup_interval.tick() => {
                     self.cleanup_stale_clients(Instant::now());
                 }
@@ -254,8 +446,15 @@ impl<V: InputVirtualDevice> Receiver<V> {
                     let dt = now.duration_since(last_motion_tick).as_micros() as u32;
                     last_motion_tick = now;
                     if let Some(client) = &mut self.client {
-                        client.gamepad.device.tick_motion(dt)?;
+                        if let Err(e) = client.gamepad.device.tick_motion(dt) {
+                            eprintln!("Motion tick error: {}", e);
+                        }
                     }
+                }
+
+                _ = heartbeat_interval.tick() => {
+                    // Nothing scheduled here for now; UDP replies are
+                    // sent per-packet in handle_packet. Reserved for future.
                 }
             }
         }
@@ -264,8 +463,7 @@ impl<V: InputVirtualDevice> Receiver<V> {
     async fn handle_packet(
         &mut self,
         buf: &[u8; core::mem::size_of::<rgb30::ControllerReport>()],
-        src: std::net::SocketAddr,
-        device_builder: &V::Builder,
+        src: SocketAddr,
     ) -> anyhow::Result<()> {
         self.stats.total_packets += 1;
 
@@ -273,18 +471,20 @@ impl<V: InputVirtualDevice> Receiver<V> {
 
         let is_new = match &self.client {
             None => true,
-            Some(cur_client) => cur_client.addr != src,
+            Some(cur) => cur.addr != src,
         };
 
         if is_new {
             eprintln!("🟢 New controller connected from {}", src);
             self.stats = ReceiverStats::new();
 
-            match Client::new(
-                src,
-                V::build(device_builder.clone())
-                    .with_context(|| anyhow::Error::msg("Error creating device"))?,
-            ) {
+            // Build the device from whichever config is currently active.
+            let config = self
+                .current_index
+                .and_then(|i| self.menu.get(i).map(|e| e.config.clone()))
+                .unwrap_or(DeviceConfig::Gamepad);
+
+            match Client::new(src, config) {
                 Ok(client) => self.client = Some(client),
                 Err(e) => {
                     eprintln!("Failed to create client for {}: {}", src, e);
@@ -301,11 +501,94 @@ impl<V: InputVirtualDevice> Receiver<V> {
             }
         }
 
-        // Reply immediately to every packet — this doubles as the heartbeat.
-        // Cheap, no extra state, and can't be starved by select!.
         let _ = self.socket.send_to(b"OKAY", src).await;
-
         Ok(())
+    }
+
+    async fn handle_control(&mut self, event: ControlEvent) {
+        match event {
+            ControlEvent::MenuOpen { reply } => {
+                // Rescan the config directory so newly added files appear.
+                self.menu = build_menu();
+                let names: Vec<String> = self
+                    .menu
+                    .iter()
+                    .map(|e| e.display_name.clone())
+                    .collect();
+                eprintln!("[control] sending menu with {} entries", names.len());
+                if reply.send(ServerMessage::MenuList(names)).await.is_err() {
+                    eprintln!("[control] reply channel closed before MENU_LIST");
+                }
+            }
+
+            ControlEvent::MenuClose => {
+                eprintln!("[control] menu closed without selection");
+            }
+
+            ControlEvent::MenuSelect { index, reply } => {
+                let entry = match self.menu.get(index as usize) {
+                    Some(e) => e.clone(),
+                    None => {
+                        eprintln!("[control] invalid menu index {}", index);
+                        let _ = reply
+                            .send(ServerMessage::MenuError(format!(
+                                "invalid index {}",
+                                index
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                eprintln!(
+                    "[control] selecting config '{}'",
+                    entry.display_name
+                );
+
+                match &mut self.client {
+                    Some(client) => {
+                        match client.switch_device(entry.config.clone()) {
+                            Ok(()) => {
+                                self.current_index = Some(index as usize);
+                                let _ = reply
+                                    .send(ServerMessage::MenuConfirmed(index))
+                                    .await;
+                            }
+                            Err(e) => {
+                                eprintln!("[control] switch failed: {}", e);
+                                let _ = reply
+                                    .send(ServerMessage::MenuError(format!(
+                                        "switch failed: {}",
+                                        e
+                                    )))
+                                    .await;
+                            }
+                        }
+                    }
+                    None => {
+                        // No client yet; just store the choice so the next
+                        // client connects with the right device.
+                        self.current_index = Some(index as usize);
+                        eprintln!(
+                            "[control] no client connected; will use '{}' on next connect",
+                            entry.display_name
+                        );
+                        let _ = reply
+                            .send(ServerMessage::MenuConfirmed(index))
+                            .await;
+                    }
+                }
+            }
+
+            ControlEvent::AppExit => {
+                eprintln!("[control] APP_EXIT requested");
+                eprintln!("[control] sender requested exit; dropping client, receiver stays up");
+                if let Some(client) = &mut self.client {
+                    client.gamepad.device.on_client_disconnect();
+                }
+                self.client = None;
+            }
+        }
     }
 
     fn cleanup_stale_clients(&mut self, now: Instant) {
@@ -321,7 +604,7 @@ impl<V: InputVirtualDevice> Receiver<V> {
         };
 
         if !keep {
-            self.client = None
+            self.client = None;
         }
     }
 
@@ -330,67 +613,40 @@ impl<V: InputVirtualDevice> Receiver<V> {
             let uptime = client.connected_at.elapsed();
             let rate = self.stats.total_packets as f64 / uptime.as_secs_f64();
 
+            let device_kind = match client.config {
+                DeviceConfig::Gamepad => "gamepad",
+                DeviceConfig::KeyboardMouse(_) => "keyboard+mouse",
+                #[cfg(feature = "crt_remote")]
+                DeviceConfig::SonyRemote(_) => "sony-remote",
+            };
+
             eprintln!("\n📊 Receiver Statistics");
             eprintln!("   Uptime: {:.1} minutes", uptime.as_secs_f64() / 60.0);
+            eprintln!("   Device: {}", device_kind);
             eprintln!("   Total packets: {}", self.stats.total_packets);
             eprintln!("   Errors: {}", self.stats.total_errors);
-            eprintln!("   Control active: {}", self.client.is_some());
             eprintln!("   Avg rate: {:.1} Hz", rate);
-
-            let client_uptime = client.last_seen.elapsed();
             eprintln!(
                 "   └─ {}: {} recv, {} lost, {:.1}s ago",
                 client.addr,
                 client.packets_received,
                 client.packets_lost,
-                client_uptime.as_secs_f64()
+                client.last_seen.elapsed().as_secs_f64()
             );
+            eprintln!();
         }
-        eprintln!();
     }
 }
 
+// --- Entry point -------------------------------------------------------
+
 pub async fn run() -> anyhow::Result<()> {
-    'try_config: {
-        if let Some(config_path) = std::env::args().nth(1) {
-            let path = PathBuf::from(&config_path);
+    let menu = build_menu();
+    eprintln!("[menu] {} entries loaded from {}", menu.len(), CONFIG_DIR);
+    for (i, entry) in menu.iter().enumerate() {
+        eprintln!("[menu]   [{}] {}", i, entry.display_name);
+    }
 
-            // Peek at the first line to detect the config type.
-            let header = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
-                .unwrap_or_default();
-
-            if header == "#CRT_REMOTE" {
-                let mappings = match SonyRemoteMappings::from_config_file(path) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        eprintln!(
-                            "Error opening sony remote config: {:#}\nfalling back to gamepad",
-                            err
-                        );
-                        break 'try_config;
-                    }
-                };
-                let mut receiver = Receiver::<SonyRemoteDevice>::new().await?;
-                return receiver.run(mappings).await;
-            }
-
-            // Otherwise, existing keyboard/mouse path.
-            let mappings = match KeyboardMouseMappings::from_config_file(path) {
-                Ok(m) => m,
-                Err(err) => {
-                    eprintln!(
-                        "Error opening config file: {:#}\ntrying gamepad emulation instead..",
-                        err
-                    );
-                    break 'try_config;
-                }
-            };
-            let mut receiver = Receiver::<KeyboardMouseDevice>::new().await?;
-            return receiver.run(mappings).await;
-        }
-    };
-    let mut receiver = Receiver::<GamepadDevice>::new().await?;
-    receiver.run(()).await
+    let mut receiver = Receiver::new(menu).await?;
+    receiver.run().await
 }

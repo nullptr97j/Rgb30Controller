@@ -4,8 +4,8 @@ const HEARTBEAT_MS: u64 = 100;
 const MAX_HEARTBEAR_FAILURES: i32 = 128;
 
 mod rgb30;
-
 mod bitset;
+mod protocol;
 
 #[cfg(all(feature = "sender", feature = "receiver"))]
 compile_error!("Can't be both 'sender' and 'receiver'.");

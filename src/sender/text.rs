@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use anyhow::{Context, Result};
 

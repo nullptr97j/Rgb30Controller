@@ -134,8 +134,8 @@ impl InputVirtualDevice for NintendoController {
 
         handle_button!(Key::A, KeyCode::BTN_EAST);
         handle_button!(Key::B, KeyCode::BTN_SOUTH);
-        handle_button!(Key::X, KeyCode::BTN_NORTH);
         handle_button!(Key::Y, KeyCode::BTN_WEST);
+        handle_button!(Key::X, KeyCode::BTN_NORTH);
         handle_button!(Key::L1, KeyCode::BTN_TL);
         handle_button!(Key::R1, KeyCode::BTN_TR);
         handle_button!(Key::L2, KeyCode::BTN_TL2);

@@ -52,4 +52,4 @@ get_controls
 cd "$GAMEDIR"
 
 $ESUDO chmod +x "$BINARY"
-SEND_RATE_HZ=69 ./$BINARY
+SEND_RATE_HZ=80 ./$BINARY

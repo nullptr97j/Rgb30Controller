@@ -225,6 +225,46 @@ impl Framebuffer {
         Ok(())
     }
 
+    pub fn draw_menu(&mut self, names: &[String], cursor: usize) -> anyhow::Result<()> {
+        self.clear();
+
+        let line_height = 44; // pixels between rows
+        let top_margin = 40; // pixels from top of screen
+        let left_margin = 40; // pixels from left of screen
+        let cursor_width = self.width as i32 - 80; // highlighted bar width
+        let cursor_height = 36;
+
+        // Header
+        self.draw_text("SELECT CONFIG", left_margin, 10);
+
+        for (i, name) in names.iter().enumerate() {
+            let y = top_margin + (i as i32) * line_height;
+
+            // Bail if we're out of screen space.
+            if y + cursor_height > self.height as i32 {
+                break;
+            }
+
+            // Highlight the cursor row.
+            if i == cursor {
+                self.draw_rect(
+                    left_margin - 10,
+                    y - 4,
+                    cursor_width as u16,
+                    cursor_height as u16,
+                    (60, 60, 120),
+                );
+            }
+
+            // Draw the name, prefixed with a marker for the current entry.
+            let prefix = if i == cursor { "> " } else { "  " };
+            let line = format!("{}{}", prefix, name);
+            self.draw_text(&line, left_margin, y);
+        }
+
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         self.inner.frame.fill(0);
     }

@@ -1,9 +1,16 @@
-use std::{io::Write, path::PathBuf};
+use std::{
+    io::Write,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use serialport::SerialPort;
 
 use crate::{back::InputVirtualDevice, rgb30};
+
+/// How long a key must be held before it starts repeating.
+const REPEAT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A single IR command that can be triggered from the RGB30.
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +89,27 @@ impl RemoteAction {
             "DISPLAY" | "INFO" => Some(Self::Display),
             _ => None,
         }
+    }
+
+    /// Whether holding this action's key should trigger repeats.
+    ///
+    /// Navigation and volume actions repeat; commit/destructive actions
+    /// (Enter, Menu, Power, Save, Reset, ServiceMenu) do not, to prevent
+    /// accidental double-presses in the service menu.
+    pub fn repeats(self) -> bool {
+        matches!(
+            self,
+            Self::Up
+                | Self::Down
+                | Self::Left
+                | Self::Right
+                | Self::Prev
+                | Self::Next
+                | Self::Increase
+                | Self::Decrease
+                | Self::VolumeUp
+                | Self::VolumeDown
+        )
     }
 }
 
@@ -195,7 +223,10 @@ fn parse_config(content: &str) -> anyhow::Result<SonyRemoteMappings> {
         "[sony_remote] Parsed config: {} button bindings, {} analog bindings, \
          port={}, baud={}, deadzone={}",
         keys.iter().filter(|a| a.is_some()).count(),
-        analogs.iter().filter(|a| !matches!(a, AnalogRemoteMapping::None)).count(),
+        analogs
+            .iter()
+            .filter(|a| !matches!(a, AnalogRemoteMapping::None))
+            .count(),
         port,
         baud,
         dead_zone
@@ -214,6 +245,9 @@ pub struct SonyRemoteDevice {
     port: Box<dyn SerialPort>,
     mappings: SonyRemoteMappings,
     prev_analog_states: [Option<(i8, i8)>; 2],
+    /// For each key, the instant of the last action fired, or None if the
+    /// key is not currently held. Used for the hold-to-repeat behavior.
+    held_keys: [Option<Instant>; rgb30::KEY_COUNT],
 }
 
 impl InputVirtualDevice for SonyRemoteDevice {
@@ -221,7 +255,7 @@ impl InputVirtualDevice for SonyRemoteDevice {
 
     fn build(mappings: Self::Builder) -> anyhow::Result<Self> {
         let port = serialport::new(&mappings.port, mappings.baud)
-            .timeout(std::time::Duration::from_millis(100))
+            .timeout(Duration::from_millis(100))
             .open()
             .with_context(|| {
                 format!(
@@ -240,6 +274,7 @@ impl InputVirtualDevice for SonyRemoteDevice {
             port,
             mappings,
             prev_analog_states: [None, None],
+            held_keys: [None; rgb30::KEY_COUNT],
         })
     }
 
@@ -254,12 +289,20 @@ impl InputVirtualDevice for SonyRemoteDevice {
             let key = rgb30::Key::from_u4(key_idx);
             let pressed = new_keys.contains(key as _);
 
-            if !pressed {
-                continue;
-            }
-
-            if let Some(action) = self.mappings.keys[key as usize] {
-                self.send_action(action)?;
+            if pressed {
+                // Fire immediately on press. If the action is repeatable,
+                // remember when we fired so tick_motion can repeat it.
+                if let Some(action) = self.mappings.keys[key as usize] {
+                    self.send_action(action)?;
+                    self.held_keys[key as usize] = if action.repeats() {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                }
+            } else {
+                // Release clears the held state regardless of action.
+                self.held_keys[key as usize] = None;
             }
         }
 
@@ -322,6 +365,44 @@ impl InputVirtualDevice for SonyRemoteDevice {
 
     fn flush(&mut self) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    fn tick_motion(&mut self, _dt_micros: u32) -> anyhow::Result<()> {
+        // The receiver calls tick_motion at 250Hz. Use it as the timer
+        // source for hold-to-repeat on the mapped buttons.
+        let now = Instant::now();
+
+        for idx in 0..rgb30::KEY_COUNT {
+            let Some(last_fire) = self.held_keys[idx] else {
+                continue;
+            };
+
+            if now.duration_since(last_fire) < REPEAT_INTERVAL {
+                continue;
+            }
+
+            if let Some(action) = self.mappings.keys[idx] {
+                // The repeats() filter was applied at press time, but
+                // double-check in case the config changed at runtime.
+                if action.repeats() {
+                    self.send_action(action)?;
+                    self.held_keys[idx] = Some(now);
+                } else {
+                    // Safety: clear the held state so we don't retry.
+                    self.held_keys[idx] = None;
+                }
+            } else {
+                self.held_keys[idx] = None;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn on_client_disconnect(&mut self) {
+        // Clear all held state so a disconnect during a hold doesn't
+        // leave a key stuck in the repeat loop.
+        self.held_keys = [None; rgb30::KEY_COUNT];
     }
 }
 
