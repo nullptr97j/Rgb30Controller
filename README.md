@@ -67,6 +67,7 @@ See `./confs/` for examples:
 - **Receiver (PC):** `cargo run --features=receiver` — creates virtual input devices via `uinput` (Linux), receives authenticated UDP packets, and emits corresponding events.
 
 Authentication uses BLAKE3 keyed hashing with a shared secret (min 16 chars) derived via `blake3::derive_key("rgb30-controller v1", secret)`. Each UDP packet carries an 8-byte authentication tag.
+Note: This provides authentication, not encryption. For hostile networks, tunnel this over WireGuard or Tailscale.)
 
 ### Requirements
 
