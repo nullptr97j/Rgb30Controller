@@ -77,7 +77,7 @@ Note: This provides authentication, not encryption. For hostile networks, tunnel
 - User in `input` group or run with `sudo` (for virtual device creation)
 
 **Handheld (Sender):**
-- Rocknix OS on RGB30 (or compatible Linux handheld)
+- dArkOS on RGB30 (or compatible Linux handheld)
 - Framebuffer access (`/dev/fb0`)
 - Input device access (`/dev/input/event*`)
 - Network connectivity to PC
